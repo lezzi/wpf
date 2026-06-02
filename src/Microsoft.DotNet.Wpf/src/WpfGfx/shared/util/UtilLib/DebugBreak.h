@@ -27,6 +27,14 @@
 void MilUnexpectedError(HRESULT hr, LPCTSTR pszContext);
 
 /// <summary>
+/// Reads (and clears) the per-thread deepest stack of the most recent ORIGIN
+/// failure HR, captured by the instrumentation layer (DoStackCapture). Used by
+/// the zombie beacon to attach the true failure-origin stack. Defined in
+/// Instrumentation.cxx. Must be called on the thread that hit the failure.
+/// </summary>
+void MilGetOriginFailure(HRESULT *phr, DWORD *pcFrames, PVOID *rgFrames, DWORD cMaxFrames);
+
+/// <summary>
 /// Breaks into the debugger if the library has been built under the vbl_wcp lab.
 ///
 /// The behavior can be overriden by setting the following registry key: 

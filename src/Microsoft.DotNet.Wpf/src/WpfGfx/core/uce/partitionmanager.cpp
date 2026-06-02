@@ -495,6 +495,177 @@ CPartitionManager::CompleteProcessing(
 }
 
 
+//+-----------------------------------------------------------------------------
+//
+//  Zombie Beacon  (diagnostic side-channel -- SPIKE)
+//
+//  Best-effort, crash-proof, out-of-band notification emitted at the instant a
+//  partition is zombified. It publishes a tiny fixed-layout record into a named
+//  shared-memory block and signals a named manual-reset event. Any observer --
+//  an in-process watchdog thread or a separate process -- can wait on the event
+//  and learn about the zombie state *immediately*, with no dependency on the UI
+//  thread, the managed back-channel, or a later SyncFlush. It also exposes the
+//  real (pre-laundering) failure HRESULT that the back-channel throws away.
+//
+//  HARD REQUIREMENT: this must NEVER crash or throw into the render thread.
+//   - The public entry point is wrapped in SEH; any fault (AV, etc.) is
+//     swallowed and the beacon permanently disables itself.
+//   - Every Win32 failure is ignored (best effort); WPF proceeds unchanged.
+//   - It is purely observational: it mutates no WPF state and takes no WPF lock.
+//   - Only ever called from the single render worker thread.
+//
+//------------------------------------------------------------------------------
+
+namespace {
+
+// Max render-thread stack frames captured at the zombify point. Raw return
+// addresses; symbolized back-end with the wpfgfx_cor3.dll PDB.
+const DWORD kMaxBeaconFrames = 32;
+
+// Fixed on-the-wire layout shared verbatim with the managed consumer.
+// pack(8), all fields naturally aligned => no padding. total size = 552 bytes.
+// Keep in sync with the C# reader (ZombieBeaconRecord).
+#pragma pack(push, 8)
+struct ZombieBeaconRecord
+{
+    volatile LONG   Sequence;                       // @0   bumped LAST; 0 == never fired
+    DWORD           ProcessId;                      // @4   GetCurrentProcessId()
+    DWORD           ThreadId;                        // @8   render thread that observed the failure
+    DWORD           FrameCount;                      // @12  valid entries in Frames (zombify-point stack)
+    ULONGLONG       TickCount;                       // @16  GetTickCount64() at publish
+    LONG            OuterHr;                         // @24  laundered code (0x88980406 / OOM / OOVM)
+    LONG            InnerHr;                         // @28  REAL root-cause HRESULT, pre-laundering
+    ULONGLONG       Frames[kMaxBeaconFrames];        // @32  zombify-point return addresses (shallow)
+    LONG            OriginHr;                        // @288 hr at the origin capture (should match InnerHr)
+    DWORD           OriginFrameCount;                // @292 valid entries in OriginFrames
+    ULONGLONG       OriginFrames[kMaxBeaconFrames];  // @296 ORIGIN (root-cause) return addresses (deep)
+};
+#pragma pack(pop)
+
+// -1 = tried and failed (permanently disabled), 0 = untried, 1 = ready.
+volatile LONG       g_zombieBeaconState = 0;
+HANDLE              g_hZombieEvent      = NULL;
+HANDLE              g_hZombieMap        = NULL;
+ZombieBeaconRecord *g_pZombieRec        = NULL;
+
+// Lazily create-or-open the named kernel objects. Whichever side (this DLL or
+// the consumer) runs first creates them; the other opens the same objects by
+// name. Manual-reset so a consumer that attaches *after* a zombie still sees it.
+bool EnsureZombieBeacon()
+{
+    if (g_zombieBeaconState == 1)  return true;
+    if (g_zombieBeaconState == -1) return false;
+
+    DWORD pid = GetCurrentProcessId();
+    WCHAR evtName[64];
+    WCHAR mapName[64];
+
+    if (FAILED(StringCchPrintfW(evtName, ARRAYSIZE(evtName), L"Local\\WpfRenderZombie_Evt_%u", pid)) ||
+        FAILED(StringCchPrintfW(mapName, ARRAYSIZE(mapName), L"Local\\WpfRenderZombie_Map_%u", pid)))
+    {
+        g_zombieBeaconState = -1;
+        return false;
+    }
+
+    HANDLE hMap = CreateFileMappingW(
+        INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE,
+        0, sizeof(ZombieBeaconRecord), mapName);
+
+    ZombieBeaconRecord *pRec = NULL;
+    if (hMap != NULL)
+    {
+        pRec = static_cast<ZombieBeaconRecord*>(
+            MapViewOfFile(hMap, FILE_MAP_WRITE, 0, 0, sizeof(ZombieBeaconRecord)));
+    }
+
+    HANDLE hEvent = CreateEventW(NULL, TRUE /*manual reset*/, FALSE /*nonsignaled*/, evtName);
+
+    if (hEvent == NULL)
+    {
+        // No event => no way to notify. Roll back and disable.
+        if (pRec != NULL) UnmapViewOfFile(pRec);
+        if (hMap != NULL) CloseHandle(hMap);
+        g_zombieBeaconState = -1;
+        return false;
+    }
+
+    // The mapping is optional: if it failed we still notify (event-only mode);
+    // the consumer just won't get the HR payload.
+    g_hZombieMap        = hMap;
+    g_pZombieRec        = pRec;
+    g_hZombieEvent      = hEvent;
+    g_zombieBeaconState = 1;
+    return true;
+}
+
+void PublishZombieBeaconCore(HRESULT outerHr, HRESULT innerHr)
+{
+    if (!EnsureZombieBeacon()) return;
+
+    if (g_pZombieRec != NULL)
+    {
+        g_pZombieRec->ProcessId = GetCurrentProcessId();
+        g_pZombieRec->ThreadId  = GetCurrentThreadId();
+        g_pZombieRec->TickCount = GetTickCount64();
+        g_pZombieRec->OuterHr   = static_cast<LONG>(outerHr);
+        g_pZombieRec->InnerHr   = static_cast<LONG>(innerHr);
+
+        // Capture the render-thread stack. RtlCaptureStackBackTrace is
+        // allocation-free, lock-free and needs no symbol handler, so it is safe
+        // on this failure path. Addresses are absolute (this process); the
+        // in-process consumer maps them to module+RVA for back-end symbolization.
+        // NB: the top few frames are the beacon plumbing itself, and this is the
+        // *zombify* stack (render loop), not the original failure site.
+        PVOID frames[kMaxBeaconFrames] = { 0 };
+        USHORT captured = RtlCaptureStackBackTrace(0, kMaxBeaconFrames, frames, NULL);
+        g_pZombieRec->FrameCount = captured;
+        for (DWORD i = 0; i < kMaxBeaconFrames; ++i)
+        {
+            g_pZombieRec->Frames[i] =
+                (i < captured) ? static_cast<ULONGLONG>(reinterpret_cast<UINT_PTR>(frames[i])) : 0;
+        }
+
+        // Second stack: the ORIGIN failure stack (deep, root-cause), captured by
+        // the instrumentation layer when the inner HR was first produced -- read
+        // here from this (render) thread's TLS. May be empty if the failure path
+        // did not flow through the instrumentation capture (e.g. some OOM paths).
+        HRESULT originHr = S_OK;
+        DWORD   originCount = 0;
+        PVOID   originFrames[kMaxBeaconFrames] = { 0 };
+        MilGetOriginFailure(&originHr, &originCount, originFrames, kMaxBeaconFrames);
+        g_pZombieRec->OriginHr = static_cast<LONG>(originHr);
+        g_pZombieRec->OriginFrameCount = originCount;
+        for (DWORD i = 0; i < kMaxBeaconFrames; ++i)
+        {
+            g_pZombieRec->OriginFrames[i] =
+                (i < originCount) ? static_cast<ULONGLONG>(reinterpret_cast<UINT_PTR>(originFrames[i])) : 0;
+        }
+
+        // Publish Sequence LAST so a polling reader never sees a torn record.
+        InterlockedIncrement(&g_pZombieRec->Sequence);
+    }
+
+    SetEvent(g_hZombieEvent);
+}
+
+// Crash-proof public entry. No local C++ objects with destructors live here
+// (required to use SEH cleanly). Any structured exception is swallowed; the
+// beacon disables itself so a fault can never repeat.
+void PublishZombieBeacon(HRESULT outerHr, HRESULT innerHr)
+{
+    __try
+    {
+        PublishZombieBeaconCore(outerHr, innerHr);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        g_zombieBeaconState = -1;
+    }
+}
+
+} // anonymous namespace
+
+
 //+-----------------------------------------------------------------------
 //
 //  Member: 
@@ -545,6 +716,14 @@ CPartitionManager::ZombifyPartitionAndCompleteProcessing(
         PartitionZombifyClearFlags,
         PartitionZombifySetFlags
         );
+
+    //
+    // SPIKE: fire the out-of-band zombie beacon. Best-effort and crash-proof --
+    // it can never throw or fault into the render thread (see PublishZombieBeacon).
+    // outer = laundered code the managed back-channel would surface;
+    // inner = the real root-cause HRESULT, which is otherwise dropped here.
+    //
+    PublishZombieBeacon(pPartition->m_hrZombieNotificationFailureReason, hrFailureCode);
 }
 
 //+-----------------------------------------------------------------------

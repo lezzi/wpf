@@ -30,6 +30,25 @@ volatile LONG g_nCurrentStackCaptureIndex = -1;
 
 
 //
+// Zombie-beacon origin capture: a per-thread, DEEP (32-frame) snapshot of the
+// most recent *origin* failure HR. The render thread reads this at zombify time
+// to attach the true failure-origin stack to the beacon, alongside the shallow
+// zombify-point stack. See MilGetOriginFailure (read at zombify) and the deep
+// capture appended to DoStackCapture below.
+//
+#define ZOMBIE_ORIGIN_MAX_FRAMES 32
+
+struct ZombieOriginCapture
+{
+    HRESULT hr;
+    DWORD   cFrames;
+    PVOID   rgFrame[ZOMBIE_ORIGIN_MAX_FRAMES];
+};
+
+__declspec(thread) ZombieOriginCapture t_zombieOrigin = { 0 };
+
+
+//
 // Windows Error Reporting integration.
 //
 
@@ -171,6 +190,31 @@ DoStackCapture(
             NULL                                        // Ignored optional param
             );
 
+    //
+    // Zombie beacon: also keep a DEEPER (32-frame) per-thread capture of the
+    // ORIGIN failure. "Deepest wins": only (re)capture when the HR changes, so
+    // the FIRST capture of a failure that re-traces as it propagates up the
+    // stack (i.e. the one closest to the root cause) is preserved. Same safety
+    // profile as the ring capture: lock-free, allocation-free, no I/O.
+    //
+    if (hr != t_zombieOrigin.hr)
+    {
+        USHORT cDeep =
+            RtlCaptureStackBackTrace(
+                1 + cFramesToSkip,              // skip the instrumentation frames
+                ZOMBIE_ORIGIN_MAX_FRAMES,
+                t_zombieOrigin.rgFrame,
+                NULL);
+
+        t_zombieOrigin.hr = hr;
+        t_zombieOrigin.cFrames = cDeep;
+
+        for (UINT i = cDeep; i < ZOMBIE_ORIGIN_MAX_FRAMES; i++)
+        {
+            t_zombieOrigin.rgFrame[i] = NULL;
+        }
+    }
+
     if (cCapturedFrames == 0)
     {
         // Set g_StackCapture to a recognizable invalid value if no frames were set.
@@ -248,6 +292,43 @@ MilInstrumentationHandleFailure(
 // but instead resets it to whatever was specified with /O
 #pragma optimize("y", on) // disable FPO
 #endif
+
+//+-----------------------------------------------------------------------
+//
+//  Function:   MilGetOriginFailure
+//
+//  Synopsis:   Reads (and then clears) the per-thread deepest origin-failure
+//              stack captured by DoStackCapture, for the zombie beacon. MUST be
+//              called on the same thread that hit the failure (the render
+//              thread), since the capture lives in thread-local storage.
+//
+//------------------------------------------------------------------------
+void
+MilGetOriginFailure(
+    __out_ecount_opt(1) HRESULT *phr,
+    __out_ecount_opt(1) DWORD   *pcFrames,
+    __out_ecount(cMaxFrames) PVOID *rgFrames,
+    DWORD cMaxFrames
+    )
+{
+    DWORD c = t_zombieOrigin.cFrames;
+    if (c > cMaxFrames)
+    {
+        c = cMaxFrames;
+    }
+
+    if (phr)      { *phr = t_zombieOrigin.hr; }
+    if (pcFrames) { *pcFrames = c; }
+
+    for (DWORD i = 0; i < cMaxFrames; i++)
+    {
+        rgFrames[i] = (i < c) ? t_zombieOrigin.rgFrame[i] : NULL;
+    }
+
+    // Reset so the next failure episode captures fresh.
+    t_zombieOrigin.hr = S_OK;
+    t_zombieOrigin.cFrames = 0;
+}
 
 //+-----------------------------------------------------------------------
 //
