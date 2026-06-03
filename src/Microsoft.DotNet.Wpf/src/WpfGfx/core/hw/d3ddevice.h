@@ -860,6 +860,21 @@ private:
 
     HRESULT FreeMarkerAndItsPredecessors(UINT uIndex);
 
+    // Recognizes device-loss HRESULTs in BOTH the D3D9 facility (D3DERR_*) and
+    // the DXGI facility (0x887A000x). WDDM / Windows-on-ARM (Adreno) drivers
+    // commonly report a recoverable device loss as DXGI_ERROR_DEVICE_REMOVED,
+    // which the D3D9-only checks miss -- the partition then zombifies (permanent
+    // freeze) instead of recovering. Treat all of them as device-lost.
+    static MIL_FORCEINLINE bool IsDeviceLostHr(HRESULT hr)
+    {
+        return hr == D3DERR_DEVICELOST
+            || hr == D3DERR_DEVICEHUNG
+            || hr == D3DERR_DEVICEREMOVED
+            || hr == static_cast<HRESULT>(0x887A0005)   // DXGI_ERROR_DEVICE_REMOVED
+            || hr == static_cast<HRESULT>(0x887A0006)   // DXGI_ERROR_DEVICE_HUNG
+            || hr == static_cast<HRESULT>(0x887A0007);  // DXGI_ERROR_DEVICE_RESET
+    }
+
     MIL_FORCEINLINE HRESULT HandleDIE(HRESULT hr)
     {
         if (hr == D3DERR_DRIVERINTERNALERROR)
@@ -869,6 +884,15 @@ private:
             // tear down the device.
             m_hrDisplayInvalid = D3DERR_DRIVERINTERNALERROR;
             hr = WGXERR_DISPLAYSTATEINVALID;
+        }
+        else if (IsDeviceLostHr(hr))
+        {
+            // Device lost/removed/hung (incl. the DXGI-form codes) surfaced from
+            // a resource/device call mid-composition. Route into the same
+            // recover-and-recreate path Present uses, instead of letting it
+            // bubble up to RenderPartition and zombify the partition.
+            hr = WGXERR_DISPLAYSTATEINVALID;
+            MarkUnusable(false /* This call is already entry protected. */);
         }
 
         return hr;

@@ -2063,13 +2063,16 @@ Cleanup:
     // Can't use HandleDIE because if we can't create swap chain
     // present won't be called.
 
-    switch (hr)
+    if (hr == D3DERR_DRIVERINTERNALERROR)
     {
-    case D3DERR_DRIVERINTERNALERROR:
         m_hrDisplayInvalid = D3DERR_DRIVERINTERNALERROR;
-        __fallthrough;
-
-    case D3DERR_DEVICELOST:
+        hr = WGXERR_DISPLAYSTATEINVALID;
+        MarkUnusable(false /* This call is already entry protected. */);
+    }
+    else if (IsDeviceLostHr(hr))
+    {
+        // Device lost/removed/hung, incl. the DXGI-form codes (e.g. ARM/Adreno
+        // reports DXGI_ERROR_DEVICE_REMOVED 0x887A0005). Recover, don't zombify.
         hr = WGXERR_DISPLAYSTATEINVALID;
         MarkUnusable(false /* This call is already entry protected. */);
     }
@@ -3473,14 +3476,7 @@ CD3DDeviceLevel1::HandlePresentFailure(
 
 
 
-    if (hr == D3DERR_DEVICELOST ||
-        hr == D3DERR_DEVICEHUNG ||  // Hw Adapter timed out and has
-                                    // been reset by the OS (LH Only)
-                                    //
-        hr == D3DERR_DEVICEREMOVED  // Hw Adapter has been removed (LH
-                                    // Only)
-                                    //
-        )
+    if (IsDeviceLostHr(hr))   // D3D9 (D3DERR_*) and DXGI (0x887A000x) device-loss forms
     {
         hr = WGXERR_DISPLAYSTATEINVALID;
         MarkUnusable(false /* This call is already entry protected. */);
