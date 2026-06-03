@@ -542,8 +542,17 @@ struct ZombieBeaconRecord
 };
 #pragma pack(pop)
 
-// -1 = tried and failed (permanently disabled), 0 = untried, 1 = ready.
-volatile LONG       g_zombieBeaconState = 0;
+// Beacon lifecycle state. Only ZB_Untried -> ZB_Initializing is contended; the
+// winner of that CAS owns creation and drives the state to ZB_Ready/ZB_Failed.
+enum ZombieBeaconState : LONG
+{
+    ZB_Failed       = -1,   // tried and failed (permanently disabled)
+    ZB_Untried      =  0,   // not yet attempted
+    ZB_Initializing =  1,   // a thread is creating the kernel objects
+    ZB_Ready        =  2,   // objects published, beacon usable
+};
+
+volatile LONG       g_zombieBeaconState = ZB_Untried;
 HANDLE              g_hZombieEvent      = NULL;
 HANDLE              g_hZombieMap        = NULL;
 ZombieBeaconRecord *g_pZombieRec        = NULL;
@@ -551,10 +560,25 @@ ZombieBeaconRecord *g_pZombieRec        = NULL;
 // Lazily create-or-open the named kernel objects. Whichever side (this DLL or
 // the consumer) runs first creates them; the other opens the same objects by
 // name. Manual-reset so a consumer that attaches *after* a zombie still sees it.
+// Thread-safe: any of the (possibly several) render worker threads may call this
+// concurrently. A single thread wins the CAS and initializes; the rest spin
+// until it publishes a terminal state.
 bool EnsureZombieBeacon()
 {
-    if (g_zombieBeaconState == 1)  return true;
-    if (g_zombieBeaconState == -1) return false;
+    for (;;)
+    {
+        LONG state = g_zombieBeaconState;
+
+        if (state == ZB_Ready)        return true;
+        if (state == ZB_Failed)       return false;
+        if (state == ZB_Initializing) { YieldProcessor(); continue; }
+
+        // state == ZB_Untried: try to claim initialization. Loser re-evaluates.
+        if (InterlockedCompareExchange(&g_zombieBeaconState, ZB_Initializing, ZB_Untried) == ZB_Untried)
+        {
+            break;  // we own initialization
+        }
+    }
 
     DWORD pid = GetCurrentProcessId();
     WCHAR evtName[64];
@@ -563,7 +587,7 @@ bool EnsureZombieBeacon()
     if (FAILED(StringCchPrintfW(evtName, ARRAYSIZE(evtName), L"Local\\WpfRenderZombie_Evt_%u", pid)) ||
         FAILED(StringCchPrintfW(mapName, ARRAYSIZE(mapName), L"Local\\WpfRenderZombie_Map_%u", pid)))
     {
-        g_zombieBeaconState = -1;
+        InterlockedExchange(&g_zombieBeaconState, ZB_Failed);
         return false;
     }
 
@@ -585,7 +609,7 @@ bool EnsureZombieBeacon()
         // No event => no way to notify. Roll back and disable.
         if (pRec != NULL) UnmapViewOfFile(pRec);
         if (hMap != NULL) CloseHandle(hMap);
-        g_zombieBeaconState = -1;
+        InterlockedExchange(&g_zombieBeaconState, ZB_Failed);
         return false;
     }
 
@@ -594,7 +618,10 @@ bool EnsureZombieBeacon()
     g_hZombieMap        = hMap;
     g_pZombieRec        = pRec;
     g_hZombieEvent      = hEvent;
-    g_zombieBeaconState = 1;
+
+    // Publish state LAST (release) so a spinning thread that observes ZB_Ready
+    // is guaranteed to see the handles/record stored above.
+    InterlockedExchange(&g_zombieBeaconState, ZB_Ready);
     return true;
 }
 
@@ -659,7 +686,9 @@ void PublishZombieBeacon(HRESULT outerHr, HRESULT innerHr)
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
-        g_zombieBeaconState = -1;
+        // Permanently disable, and release any thread spinning on ZB_Initializing
+        // in case we faulted mid-initialization.
+        InterlockedExchange(&g_zombieBeaconState, ZB_Failed);
     }
 }
 
