@@ -36,6 +36,22 @@ volatile LONG g_nCurrentStackCaptureIndex = -1;
 // zombify-point stack. See MilGetOriginFailure (read at zombify) and the deep
 // capture appended to DoStackCapture below.
 //
+// Storage is per-thread, allocated ON DEMAND via a dynamic TLS slot, so only
+// threads that actually capture a failure pay the ~264-byte cost. We avoid a
+// file-scope __declspec(thread): that is *static* TLS, which would reserve the
+// struct on EVERY thread (managed/thread-pool threads included) for its whole
+// life, and -- being the DLL's only static TLS -- would also void the
+// DisableThreadLibraryCalls optimization in MILCoreDllMain.
+//
+// TLS (not a shared singleton) keeps it thread-safe by construction: each thread
+// gets its own buffer, so there is no cross-thread sharing and no torn reads.
+// Lifetime: allocated lazily on a thread's first capture (DoStackCapture), and
+// freed as soon as it is consumed (MilGetOriginFailure, on the render thread at
+// zombify). A thread that captures but never zombifies keeps its one buffer
+// until the process exits -- a tiny, bounded leak confined to failure paths,
+// which is an acceptable trade for staying contained to this file (no DllMain
+// teardown, no FLS callback).
+//
 #define ZOMBIE_ORIGIN_MAX_FRAMES 32
 
 struct ZombieOriginCapture
@@ -45,7 +61,48 @@ struct ZombieOriginCapture
     PVOID   rgFrame[ZOMBIE_ORIGIN_MAX_FRAMES];
 };
 
-__declspec(thread) ZombieOriginCapture t_zombieOrigin = { 0 };
+// Dynamic TLS index backing the per-thread capture, allocated once (thread-safe
+// via InitOnce). TLS_OUT_OF_INDEXES means unavailable -> capture is a no-op.
+static DWORD     g_dwZombieOriginTls         = TLS_OUT_OF_INDEXES;
+static INIT_ONCE g_zombieOriginTlsInitOnce   = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK
+InitZombieOriginTls(PINIT_ONCE, PVOID, PVOID *)
+{
+    g_dwZombieOriginTls = TlsAlloc();
+    return TRUE;
+}
+
+// Returns this thread's origin-capture buffer. When fAllocate is true it is
+// created on first use; best effort -- returns NULL on OOM (or if the TLS index
+// is unavailable), in which case the caller simply skips the origin capture.
+// When false, returns NULL if this thread never captured. Lock-free after the
+// one-time per-thread allocation.
+static ZombieOriginCapture *
+GetZombieOriginCapture(bool fAllocate)
+{
+    InitOnceExecuteOnce(&g_zombieOriginTlsInitOnce, InitZombieOriginTls, NULL, NULL);
+
+    if (g_dwZombieOriginTls == TLS_OUT_OF_INDEXES)
+    {
+        return NULL;
+    }
+
+    ZombieOriginCapture *p =
+        static_cast<ZombieOriginCapture *>(TlsGetValue(g_dwZombieOriginTls));
+
+    if (p == NULL && fAllocate)
+    {
+        p = static_cast<ZombieOriginCapture *>(
+            HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(ZombieOriginCapture)));
+        if (p != NULL)
+        {
+            TlsSetValue(g_dwZombieOriginTls, p);
+        }
+    }
+
+    return p;
+}
 
 
 //
@@ -194,24 +251,27 @@ DoStackCapture(
     // Zombie beacon: also keep a DEEPER (32-frame) per-thread capture of the
     // ORIGIN failure. "Deepest wins": only (re)capture when the HR changes, so
     // the FIRST capture of a failure that re-traces as it propagates up the
-    // stack (i.e. the one closest to the root cause) is preserved. Same safety
-    // profile as the ring capture: lock-free, allocation-free, no I/O.
+    // stack (i.e. the one closest to the root cause) is preserved. The backing
+    // buffer is allocated once per thread on its first capture (see
+    // GetZombieOriginCapture) and reused thereafter; on OOM the helper returns
+    // NULL and we just skip -- it never fails the surrounding error path.
     //
-    if (hr != t_zombieOrigin.hr)
+    ZombieOriginCapture *pOrigin = GetZombieOriginCapture(/* fAllocate */ true);
+    if (pOrigin != NULL && hr != pOrigin->hr)
     {
         USHORT cDeep =
             RtlCaptureStackBackTrace(
                 1 + cFramesToSkip,              // skip the instrumentation frames
                 ZOMBIE_ORIGIN_MAX_FRAMES,
-                t_zombieOrigin.rgFrame,
+                pOrigin->rgFrame,
                 NULL);
 
-        t_zombieOrigin.hr = hr;
-        t_zombieOrigin.cFrames = cDeep;
+        pOrigin->hr = hr;
+        pOrigin->cFrames = cDeep;
 
         for (UINT i = cDeep; i < ZOMBIE_ORIGIN_MAX_FRAMES; i++)
         {
-            t_zombieOrigin.rgFrame[i] = NULL;
+            pOrigin->rgFrame[i] = NULL;
         }
     }
 
@@ -311,23 +371,31 @@ MilGetOriginFailure(
     DWORD cMaxFrames
     )
 {
-    DWORD c = t_zombieOrigin.cFrames;
+    ZombieOriginCapture *pOrigin = GetZombieOriginCapture(/* fAllocate */ false);
+
+    DWORD c = (pOrigin != NULL) ? pOrigin->cFrames : 0;
     if (c > cMaxFrames)
     {
         c = cMaxFrames;
     }
 
-    if (phr)      { *phr = t_zombieOrigin.hr; }
+    if (phr)      { *phr = (pOrigin != NULL) ? pOrigin->hr : S_OK; }
     if (pcFrames) { *pcFrames = c; }
 
     for (DWORD i = 0; i < cMaxFrames; i++)
     {
-        rgFrames[i] = (i < c) ? t_zombieOrigin.rgFrame[i] : NULL;
+        rgFrames[i] = (pOrigin != NULL && i < c) ? pOrigin->rgFrame[i] : NULL;
     }
 
-    // Reset so the next failure episode captures fresh.
-    t_zombieOrigin.hr = S_OK;
-    t_zombieOrigin.cFrames = 0;
+    // Consumed: free this thread's buffer now (the render thread calls this at
+    // zombify, just after copying the frames out above). Clear the slot first so
+    // a later capture on this thread re-allocates fresh rather than reusing a
+    // freed pointer.
+    if (pOrigin != NULL)
+    {
+        TlsSetValue(g_dwZombieOriginTls, NULL);
+        HeapFree(GetProcessHeap(), 0, pOrigin);
+    }
 }
 
 //+-----------------------------------------------------------------------

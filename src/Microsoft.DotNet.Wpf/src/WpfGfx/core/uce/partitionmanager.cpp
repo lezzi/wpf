@@ -500,19 +500,34 @@ CPartitionManager::CompleteProcessing(
 //  Zombie Beacon  (diagnostic side-channel -- SPIKE)
 //
 //  Best-effort, crash-proof, out-of-band notification emitted at the instant a
-//  partition is zombified. It publishes a tiny fixed-layout record into a named
-//  shared-memory block and signals a named manual-reset event. Any observer --
-//  an in-process watchdog thread or a separate process -- can wait on the event
-//  and learn about the zombie state *immediately*, with no dependency on the UI
-//  thread, the managed back-channel, or a later SyncFlush. It also exposes the
-//  real (pre-laundering) failure HRESULT that the back-channel throws away.
+//  partition is zombified. It connects to a named-pipe server owned by the
+//  consumer (an in-process watchdog thread created at startup) and writes a tiny
+//  fixed-layout record as a single message. The consumer learns about the zombie
+//  *immediately*, with no dependency on the UI thread, the managed back-channel,
+//  or a later SyncFlush. It also exposes the real (pre-laundering) failure
+//  HRESULT that the back-channel throws away.
 //
-//  HARD REQUIREMENT: this must NEVER crash or throw into the render thread.
+//  Why a pipe and not shared memory: the record is a one-shot framed message the
+//  OS synchronizes for us. There is no shared mutable region, no lazy
+//  create-or-open race, no torn-read / sequence protocol, and no kernel-object
+//  lifetime to manage across the life of the DLL. Each publish is a
+//  self-contained CreateFile / WriteFile / CloseHandle on stack-local handles,
+//  which removes the threading machinery the shared-memory design required.
+//
+//  HARD REQUIREMENT: this must NEVER crash, throw, or block the render thread.
 //   - The public entry point is wrapped in SEH; any fault (AV, etc.) is
 //     swallowed and the beacon permanently disables itself.
+//   - It never blocks: if no consumer is listening, CreateFile fails fast and we
+//     drop the beacon. (CreateFile on a pipe does not wait for an instance --
+//     only WaitNamedPipe would, and we never call it.) A single small message
+//     into a message-mode pipe is buffered by the kernel, so the write returns
+//     without waiting on the reader.
 //   - Every Win32 failure is ignored (best effort); WPF proceeds unchanged.
 //   - It is purely observational: it mutates no WPF state and takes no WPF lock.
-//   - Only ever called from the single render worker thread.
+//
+//  Because the consumer must already be listening when the zombie fires, the
+//  managed side creates the pipe server in advance (at startup). A zombie that
+//  occurs while nobody is listening is simply dropped.
 //
 //------------------------------------------------------------------------------
 
@@ -522,13 +537,15 @@ namespace {
 // addresses; symbolized back-end with the wpfgfx_cor3.dll PDB.
 const DWORD kMaxBeaconFrames = 32;
 
-// Fixed on-the-wire layout shared verbatim with the managed consumer.
+// Fixed on-the-wire layout shared verbatim with the managed consumer. Written
+// as a single message on a message-mode pipe, so the reader receives exactly
+// one record per message -- no sequence/torn-read protocol needed.
 // pack(8), all fields naturally aligned => no padding. total size = 552 bytes.
 // Keep in sync with the C# reader (ZombieBeaconRecord).
 #pragma pack(push, 8)
 struct ZombieBeaconRecord
 {
-    volatile LONG   Sequence;                       // @0   bumped LAST; 0 == never fired
+    LONG            Reserved;                        // @0   reserved (always 0); alignment slot before TickCount
     DWORD           ProcessId;                      // @4   GetCurrentProcessId()
     DWORD           ThreadId;                        // @8   render thread that observed the failure
     DWORD           FrameCount;                      // @12  valid entries in Frames (zombify-point stack)
@@ -542,146 +559,87 @@ struct ZombieBeaconRecord
 };
 #pragma pack(pop)
 
-// Beacon lifecycle state. Only ZB_Untried -> ZB_Initializing is contended; the
-// winner of that CAS owns creation and drives the state to ZB_Ready/ZB_Failed.
-enum ZombieBeaconState : LONG
-{
-    ZB_Failed       = -1,   // tried and failed (permanently disabled)
-    ZB_Untried      =  0,   // not yet attempted
-    ZB_Initializing =  1,   // a thread is creating the kernel objects
-    ZB_Ready        =  2,   // objects published, beacon usable
-};
-
-volatile LONG       g_zombieBeaconState = ZB_Untried;
-HANDLE              g_hZombieEvent      = NULL;
-HANDLE              g_hZombieMap        = NULL;
-ZombieBeaconRecord *g_pZombieRec        = NULL;
-
-// Lazily create-or-open the named kernel objects. Whichever side (this DLL or
-// the consumer) runs first creates them; the other opens the same objects by
-// name. Manual-reset so a consumer that attaches *after* a zombie still sees it.
-// Thread-safe: any of the (possibly several) render worker threads may call this
-// concurrently. A single thread wins the CAS and initializes; the rest spin
-// until it publishes a terminal state.
-bool EnsureZombieBeacon()
-{
-    for (;;)
-    {
-        // Acquire load: pairs with the InterlockedExchange(ZB_Ready) release in
-        // the init winner, so observing ZB_Ready guarantees the handles/record
-        // it stored are visible. Matters on ARM64 (weak memory model); a plain
-        // volatile read would not be an acquire there.
-        LONG state = ReadAcquire(&g_zombieBeaconState);
-
-        if (state == ZB_Ready)        return true;
-        if (state == ZB_Failed)       return false;
-        if (state == ZB_Initializing) { YieldProcessor(); continue; }
-
-        // state == ZB_Untried: try to claim initialization. Loser re-evaluates.
-        if (InterlockedCompareExchange(&g_zombieBeaconState, ZB_Initializing, ZB_Untried) == ZB_Untried)
-        {
-            break;  // we own initialization
-        }
-    }
-
-    DWORD pid = GetCurrentProcessId();
-    WCHAR evtName[64];
-    WCHAR mapName[64];
-
-    if (FAILED(StringCchPrintfW(evtName, ARRAYSIZE(evtName), L"Local\\WpfRenderZombie_Evt_%u", pid)) ||
-        FAILED(StringCchPrintfW(mapName, ARRAYSIZE(mapName), L"Local\\WpfRenderZombie_Map_%u", pid)))
-    {
-        InterlockedExchange(&g_zombieBeaconState, ZB_Failed);
-        return false;
-    }
-
-    HANDLE hMap = CreateFileMappingW(
-        INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE,
-        0, sizeof(ZombieBeaconRecord), mapName);
-
-    ZombieBeaconRecord *pRec = NULL;
-    if (hMap != NULL)
-    {
-        pRec = static_cast<ZombieBeaconRecord*>(
-            MapViewOfFile(hMap, FILE_MAP_WRITE, 0, 0, sizeof(ZombieBeaconRecord)));
-    }
-
-    HANDLE hEvent = CreateEventW(NULL, TRUE /*manual reset*/, FALSE /*nonsignaled*/, evtName);
-
-    if (hEvent == NULL)
-    {
-        // No event => no way to notify. Roll back and disable.
-        if (pRec != NULL) UnmapViewOfFile(pRec);
-        if (hMap != NULL) CloseHandle(hMap);
-        InterlockedExchange(&g_zombieBeaconState, ZB_Failed);
-        return false;
-    }
-
-    // The mapping is optional: if it failed we still notify (event-only mode);
-    // the consumer just won't get the HR payload.
-    g_hZombieMap        = hMap;
-    g_pZombieRec        = pRec;
-    g_hZombieEvent      = hEvent;
-
-    // Publish state LAST (release) so a spinning thread that observes ZB_Ready
-    // is guaranteed to see the handles/record stored above.
-    InterlockedExchange(&g_zombieBeaconState, ZB_Ready);
-    return true;
-}
+// The C# consumer (ZombieBeaconWatcher) reads this record at fixed byte offsets
+// and hard-codes its size. Pin the layout here so any field add/reorder/retype
+// that changes the size fails the build instead of silently breaking the reader.
+static_assert(sizeof(ZombieBeaconRecord) == 552,
+              "ZombieBeaconRecord layout changed; update the C# consumer (ZombieBeaconWatcher) to match.");
 
 void PublishZombieBeaconCore(HRESULT outerHr, HRESULT innerHr)
 {
-    if (!EnsureZombieBeacon()) return;
+    // Build the record entirely on the stack. Nothing is shared, so there is
+    // nothing the consumer can tear out from under us and nothing to keep alive.
+    // rec is zero-initialized, so Reserved and any unused frame slots stay 0.
+    ZombieBeaconRecord rec = { 0 };
+    rec.ProcessId = GetCurrentProcessId();
+    rec.ThreadId  = GetCurrentThreadId();
+    rec.TickCount = GetTickCount64();
+    rec.OuterHr   = static_cast<LONG>(outerHr);
+    rec.InnerHr   = static_cast<LONG>(innerHr);
 
-    if (g_pZombieRec != NULL)
+    // Capture the render-thread stack. RtlCaptureStackBackTrace is
+    // allocation-free, lock-free and needs no symbol handler, so it is safe on
+    // this failure path. Addresses are absolute (this process); the consumer
+    // maps them to module+RVA for back-end symbolization. NB: the top few frames
+    // are the beacon plumbing itself, and this is the *zombify* stack (render
+    // loop), not the original failure site.
+    PVOID frames[kMaxBeaconFrames] = { 0 };
+    USHORT captured = RtlCaptureStackBackTrace(0, kMaxBeaconFrames, frames, NULL);
+    rec.FrameCount = captured;
+    for (DWORD i = 0; i < captured; ++i)
     {
-        g_pZombieRec->ProcessId = GetCurrentProcessId();
-        g_pZombieRec->ThreadId  = GetCurrentThreadId();
-        g_pZombieRec->TickCount = GetTickCount64();
-        g_pZombieRec->OuterHr   = static_cast<LONG>(outerHr);
-        g_pZombieRec->InnerHr   = static_cast<LONG>(innerHr);
-
-        // Capture the render-thread stack. RtlCaptureStackBackTrace is
-        // allocation-free, lock-free and needs no symbol handler, so it is safe
-        // on this failure path. Addresses are absolute (this process); the
-        // in-process consumer maps them to module+RVA for back-end symbolization.
-        // NB: the top few frames are the beacon plumbing itself, and this is the
-        // *zombify* stack (render loop), not the original failure site.
-        PVOID frames[kMaxBeaconFrames] = { 0 };
-        USHORT captured = RtlCaptureStackBackTrace(0, kMaxBeaconFrames, frames, NULL);
-        g_pZombieRec->FrameCount = captured;
-        for (DWORD i = 0; i < kMaxBeaconFrames; ++i)
-        {
-            g_pZombieRec->Frames[i] =
-                (i < captured) ? static_cast<ULONGLONG>(reinterpret_cast<UINT_PTR>(frames[i])) : 0;
-        }
-
-        // Second stack: the ORIGIN failure stack (deep, root-cause), captured by
-        // the instrumentation layer when the inner HR was first produced -- read
-        // here from this (render) thread's TLS. May be empty if the failure path
-        // did not flow through the instrumentation capture (e.g. some OOM paths).
-        HRESULT originHr = S_OK;
-        DWORD   originCount = 0;
-        PVOID   originFrames[kMaxBeaconFrames] = { 0 };
-        MilGetOriginFailure(&originHr, &originCount, originFrames, kMaxBeaconFrames);
-        g_pZombieRec->OriginHr = static_cast<LONG>(originHr);
-        g_pZombieRec->OriginFrameCount = originCount;
-        for (DWORD i = 0; i < kMaxBeaconFrames; ++i)
-        {
-            g_pZombieRec->OriginFrames[i] =
-                (i < originCount) ? static_cast<ULONGLONG>(reinterpret_cast<UINT_PTR>(originFrames[i])) : 0;
-        }
-
-        // Publish Sequence LAST so a polling reader never sees a torn record.
-        InterlockedIncrement(&g_pZombieRec->Sequence);
+        rec.Frames[i] = static_cast<ULONGLONG>(reinterpret_cast<UINT_PTR>(frames[i]));
     }
 
-    SetEvent(g_hZombieEvent);
+    // Second stack: the ORIGIN failure stack (deep, root-cause), captured by the
+    // instrumentation layer when the inner HR was first produced -- read here
+    // from this (render) thread's TLS. May be empty if the failure path did not
+    // flow through the instrumentation capture (e.g. some OOM paths).
+    HRESULT originHr = S_OK;
+    DWORD   originCount = 0;
+    PVOID   originFrames[kMaxBeaconFrames] = { 0 };
+    MilGetOriginFailure(&originHr, &originCount, originFrames, kMaxBeaconFrames);
+    rec.OriginHr = static_cast<LONG>(originHr);
+    rec.OriginFrameCount = originCount;
+    for (DWORD i = 0; i < originCount; ++i)
+    {
+        rec.OriginFrames[i] = static_cast<ULONGLONG>(reinterpret_cast<UINT_PTR>(originFrames[i]));
+    }
+
+    // Per-process name. Keep in sync with the consumer, which must host a
+    // message-mode NamedPipeServerStream at exactly this name.
+    WCHAR pipeName[64];
+    if (FAILED(StringCchPrintfW(pipeName, ARRAYSIZE(pipeName),
+            L"\\\\.\\pipe\\WpfRenderZombie_%u", GetCurrentProcessId())))
+    {
+        return;
+    }
+
+    // Connect to the consumer's server. Fails fast if nobody is listening (or
+    // all instances are busy) -- it never blocks the render thread.
+    HANDLE hPipe = CreateFileW(
+        pipeName, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    if (hPipe == INVALID_HANDLE_VALUE)
+    {
+        return;  // no consumer -> drop the beacon, leave WPF untouched
+    }
+
+    // One fixed-size message = one atomic record on the message-mode pipe. The
+    // result is ignored: this is best effort and must never affect the caller.
+    //
+    // No-block contract: the consumer's server must use an input buffer >=
+    // sizeof(rec). A single message that fits the buffer is copied to the kernel
+    // and this write returns immediately, even before the server reads it, so a
+    // slow/wedged reader cannot stall the render thread.
+    DWORD written = 0;
+    WriteFile(hPipe, &rec, sizeof(rec), &written, NULL);
+
+    CloseHandle(hPipe);
 }
 
 // Crash-proof public entry. No local C++ objects with destructors live here
-// (required to use SEH cleanly). Any structured exception is swallowed; the
-// beacon disables itself so a fault can never repeat.
+// (required to use SEH cleanly). Any structured exception is swallowed so a
+// fault on this best-effort path can never reach the render thread.
 void PublishZombieBeacon(HRESULT outerHr, HRESULT innerHr)
 {
     __try
@@ -690,9 +648,7 @@ void PublishZombieBeacon(HRESULT outerHr, HRESULT innerHr)
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
-        // Permanently disable, and release any thread spinning on ZB_Initializing
-        // in case we faulted mid-initialization.
-        InterlockedExchange(&g_zombieBeaconState, ZB_Failed);
+        // Swallow: the beacon is best effort and must never disturb the caller.
     }
 }
 
