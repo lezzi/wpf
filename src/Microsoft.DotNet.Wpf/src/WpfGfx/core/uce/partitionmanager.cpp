@@ -567,7 +567,11 @@ bool EnsureZombieBeacon()
 {
     for (;;)
     {
-        LONG state = g_zombieBeaconState;
+        // Acquire load: pairs with the InterlockedExchange(ZB_Ready) release in
+        // the init winner, so observing ZB_Ready guarantees the handles/record
+        // it stored are visible. Matters on ARM64 (weak memory model); a plain
+        // volatile read would not be an acquire there.
+        LONG state = ReadAcquire(&g_zombieBeaconState);
 
         if (state == ZB_Ready)        return true;
         if (state == ZB_Failed)       return false;
